@@ -25,10 +25,14 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - name: Install wfctl
-        run: |
-          wfctl_version="$(go list -m -f '{{.Version}}' github.com/GoCodeAlone/workflow)"
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-          go install "github.com/GoCodeAlone/workflow/cmd/wfctl@${wfctl_version}"
+      - name: Install wfctl v0.68.2
+        uses: GoCodeAlone/setup-wfctl@2e0915cc52dc050bd004dd2116ee151f5c243de7 # v1.3.0
+        with:
+          version: v0.68.2
+          install-dir: ${{ runner.temp }}/wfctl-bin
+          expected-sha256: cde71cde2d08f1af9fdfad4def1d840df9793ce7ad648c7c2a6defa1affd3e32 # linux-amd64
+          use-cache: 'false'
+          skip-update: true
       - name: Validate plugin manifest
-        run: wfctl plugin validate -file plugin.json
+        run: |
+          "${{ runner.temp }}/wfctl-bin/wfctl" plugin validate -file plugin.json
