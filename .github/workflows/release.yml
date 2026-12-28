@@ -35,35 +35,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       # workflow#765: runtime truth-check via plugin verify-capabilities.
       - name: Verify capabilities (runtime truth-check)
-        run: |
-          set -euo pipefail
-          refuse() {
-            echo "::error::Invalid native messaging-core artifact: $1" >&2
-            exit 1
-          }
-          case "$(uname -s)/$(uname -m)" in
-            Linux/x86_64|Linux/amd64) arch=amd64 ;;
-            Linux/aarch64|Linux/arm64) arch=arm64 ;;
-            *) refuse "unsupported runner" ;;
-          esac
-          [[ -d dist && ! -L dist && -f dist/artifacts.json && ! -L dist/artifacts.json ]] || refuse "missing or linked dist metadata"
-          BIN=$(jq -ers --arg arch "$arch" --arg plugin workflow-plugin-messaging-core '
-            select(length == 1 and (.[0] | type) == "array") | .[0]
-            | select(all(.[]; type == "object"))
-            | map(select(.type == "Binary" and .goos == "linux" and .goarch == $arch))
-            | select(length == 1) | .[0]
-            | select(.name == $plugin and .extra.ID == $plugin)
-            | .path | strings
-            | select(test("\\Adist/([A-Za-z0-9_-][A-Za-z0-9_.-]*/)*" + $plugin + "\\z"))
-          ' dist/artifacts.json) || refuse "expected one linux/$arch Binary with matching name, build ID and path"
-          parent=$BIN
-          while [[ "$parent" != dist ]]; do
-            [[ "$parent" == dist/* ]] || refuse "binary path outside dist"
-            parent=${parent%/*}
-            [[ -d "$parent" && ! -L "$parent" ]] || refuse "missing or linked binary directory"
-          done
-          [[ -f "$BIN" && -x "$BIN" && ! -L "$BIN" ]] || refuse "expected a regular executable"
-          "${{ runner.temp }}/wfctl-bin/wfctl" plugin verify-capabilities --binary "$BIN" .
+        run: bash scripts/verify-native-release.sh "${{ runner.temp }}/wfctl-bin/wfctl"
       - name: Verify shipped plugin.json carries tag (post-build)
         run: |
           "${{ runner.temp }}/wfctl-bin/wfctl" plugin validate-contract --for-publish --tag "${{ github.ref_name }}" --release-dir . .
