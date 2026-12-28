@@ -16,12 +16,13 @@ jobs:
         with:
           go-version-file: go.mod
       - name: Install wfctl v0.63.2
-        run: |
-          mkdir -p "${RUNNER_TEMP}/wfctl-bin"
-          curl -sSfL -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
-            -o "${RUNNER_TEMP}/wfctl-bin/wfctl" \
-            "https://github.com/GoCodeAlone/workflow/releases/download/v0.63.2/wfctl-linux-amd64"
-          chmod +x "${RUNNER_TEMP}/wfctl-bin/wfctl"
+        uses: GoCodeAlone/setup-wfctl@2e0915cc52dc050bd004dd2116ee151f5c243de7 # v1.3.0
+        with:
+          version: v0.63.2
+          install-dir: ${{ runner.temp }}/wfctl-bin
+          expected-sha256: 046b445cf14ba53d7b4185b43ebd20528a7c118b33dcb8a7c38cd5094e274fb0 # linux-amd64
+          use-cache: 'false'
+          skip-update: true
       - name: Validate plugin contract for publish (pre-build)
         run: |
           "${{ runner.temp }}/wfctl-bin/wfctl" plugin validate-contract --for-publish --tag "${{ github.ref_name }}" .
@@ -35,15 +36,33 @@ jobs:
       # workflow#765: runtime truth-check via plugin verify-capabilities.
       - name: Verify capabilities (runtime truth-check)
         run: |
-          RUNNER_ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-          BIN=$(jq -r --arg arch "$RUNNER_ARCH" \
-            '[.[] | select(.type=="Binary" and .goos=="linux" and .goarch==$arch and (.name|startswith("workflow-plugin-messaging-core")))] | .[0].path // ""' \
-            dist/artifacts.json)
-          if [ -z "$BIN" ] || [ "$BIN" = "null" ]; then
-            echo "::warning::No matching linux/$RUNNER_ARCH binary in dist/artifacts.json; skipping verify-capabilities"
-            jq '.[] | {name, type, goos, goarch, path}' dist/artifacts.json
-            exit 0
-          fi
+          set -euo pipefail
+          refuse() {
+            echo "::error::Invalid native messaging-core artifact: $1" >&2
+            exit 1
+          }
+          case "$(uname -s)/$(uname -m)" in
+            Linux/x86_64|Linux/amd64) arch=amd64 ;;
+            Linux/aarch64|Linux/arm64) arch=arm64 ;;
+            *) refuse "unsupported runner" ;;
+          esac
+          [[ -d dist && ! -L dist && -f dist/artifacts.json && ! -L dist/artifacts.json ]] || refuse "missing or linked dist metadata"
+          BIN=$(jq -ers --arg arch "$arch" --arg plugin workflow-plugin-messaging-core '
+            select(length == 1 and (.[0] | type) == "array") | .[0]
+            | select(all(.[]; type == "object"))
+            | map(select(.type == "Binary" and .goos == "linux" and .goarch == $arch))
+            | select(length == 1) | .[0]
+            | select(.name == $plugin and .extra.ID == $plugin)
+            | .path | strings
+            | select(test("\\Adist/([A-Za-z0-9_-][A-Za-z0-9_.-]*/)*" + $plugin + "\\z"))
+          ' dist/artifacts.json) || refuse "expected one linux/$arch Binary with matching name, build ID and path"
+          parent=$BIN
+          while [[ "$parent" != dist ]]; do
+            [[ "$parent" == dist/* ]] || refuse "binary path outside dist"
+            parent=${parent%/*}
+            [[ -d "$parent" && ! -L "$parent" ]] || refuse "missing or linked binary directory"
+          done
+          [[ -f "$BIN" && -x "$BIN" && ! -L "$BIN" ]] || refuse "expected a regular executable"
           "${{ runner.temp }}/wfctl-bin/wfctl" plugin verify-capabilities --binary "$BIN" .
       - name: Verify shipped plugin.json carries tag (post-build)
         run: |
