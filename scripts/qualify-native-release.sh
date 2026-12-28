@@ -4,14 +4,47 @@ set -euo pipefail
 [[ $# == 1 && "$1" == /* ]] || exit 1
 wfctl=$1
 [[ "$(uname -s)/$(uname -m)" == Linux/x86_64 ]] || exit 1
-[[ "$(go env GOTOOLCHAIN)" == local && -f "$wfctl" && ! -L "$wfctl" && -x "$wfctl" ]] || exit 1
+[[ -f "$wfctl" && ! -L "$wfctl" && -x "$wfctl" ]] || exit 1
 printf '%s  %s\n' 046b445cf14ba53d7b4185b43ebd20528a7c118b33dcb8a7c38cd5094e274fb0 "$wfctl" | sha256sum -c -
 scratch="$(mktemp -d "${RUNNER_TEMP:?}/messaging-native-snapshot.XXXXXXXX")"
-trap 'rm -rf -- "$scratch"' EXIT
-mkdir "$scratch/home"
-export HOME="$scratch/home" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+cleanup() {
+  local rc=$?
+  trap - EXIT
+  # Go module trees are read-only by default; clean only our explicit cache.
+  if GOMODCACHE="$scratch/mod" go clean -modcache >"$scratch/cleanup.log" 2>&1; then
+    if rm -rf -- "$scratch"; then
+      exit "$rc"
+    fi
+  fi
+  echo "::error::Could not clean owned native snapshot scratch" >&2
+  if [[ "$rc" == 0 ]]; then rc=1; fi
+  exit "$rc"
+}
+export HOME="$scratch/home" GOMODCACHE="$scratch/mod" GOCACHE="$scratch/build"
+export XDG_CONFIG_HOME="$HOME/.config"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
 export GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org GOTOOLCHAIN=local
 export GOAUTH=off GOWORK=off GOENV=off
+mkdir -p "$XDG_CONFIG_HOME"
+configure_owned_telemetry() {
+  # The Go command may otherwise launch a sidecar that recreates HOME after rm.
+  [[ "$HOME" == "$scratch/home" && "$XDG_CONFIG_HOME" == "$HOME/.config" ]] || return 1
+  # These inherited Go test/sidecar flags can override or bypass normal mode.
+  unset TEST_TELEMETRY_DIR GO_TELEMETRY_CHILD GO_TELEMETRY_CHILD_UPLOAD || return 1
+  go telemetry off || return 1
+  local expected effective
+  case "$(uname -s)" in
+    Linux) expected="$XDG_CONFIG_HOME/go/telemetry" ;;
+    Darwin) expected="$HOME/Library/Application Support/go/telemetry" ;;
+    *) return 1 ;;
+  esac
+  effective="$(go env GOTELEMETRY GOTELEMETRYDIR GOTOOLCHAIN)" || return 1
+  [[ "$effective" == "off"$'\n'"$expected"$'\nlocal' ]] || return 1
+  [[ -f "$expected/mode" && ! -L "$expected/mode" && ! -e "$expected/local" && ! -e "$expected/upload" ]]
+}
+# Do not launch another Go command or delete an uncertain HOME if this fails.
+configure_owned_telemetry || { echo "::error::Owned Go telemetry-off setup failed" >&2; exit 1; }
+trap cleanup EXIT
 # Verified official immutable GoReleaser v2.20.7 assets; no action token.
 url=https://github.com/goreleaser/goreleaser/releases/download/v2.20.7
 curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 120 --max-filesize 5271 \
@@ -54,6 +87,12 @@ cp plugin.json "$scratch/original-plugin.json"
 "$scratch/goreleaser" check --config "$scratch/snapshot.yaml"
 # Snapshot implies skip publish/announce/validate; explicit skip publish as well.
 "$scratch/goreleaser" release --snapshot --clean --skip=publish --config "$scratch/snapshot.yaml" --timeout=10m
+# wfctl v0.63.2 unwraps to strconv.ErrSyntax, dropping Validate's context.
+# The separately observed basic result below binds the exact manifest.
+native_default_refused() {
+  [[ "$1" == 1 ]] || return 1
+  printf '%s\n' 'error: invalid syntax' | cmp -s - "$2"
+}
 # Observe the actual default prerelease stamp, not a fabricated one.
 default_version="$(jq -er '.version | strings | select(test("^[0-9]+\\.[0-9]+\\.[0-9]+-SNAPSHOT-[0-9a-f]+$"))' plugin.json)"
 printf 'DEFAULT_SNAPSHOT_VERSION=%s\n' "$default_version"
@@ -67,13 +106,7 @@ grep -Fq '1 contract check(s) failed' "$scratch/default-basic.log"
 status=0
 bash scripts/verify-native-release.sh "$wfctl" >"$scratch/default-native.log" 2>&1 || status=$?
 cat "$scratch/default-native.log"
-[[ "$status" == 1 ]]
-grep -Fq "plugin.json validate: manifest: invalid version \"$default_version\"" "$scratch/default-native.log"
-if grep -q '^NATIVE_BINARY=' "$scratch/default-native.log"; then
-  exit 1
-else
-  [[ $? == 1 ]]
-fi
+native_default_refused "$status" "$scratch/default-native.log"
 status=0
 "$wfctl" plugin validate-contract --for-publish --tag "v$default_version" --release-dir . . >"$scratch/default-strict.log" 2>&1 || status=$?
 cat "$scratch/default-strict.log"

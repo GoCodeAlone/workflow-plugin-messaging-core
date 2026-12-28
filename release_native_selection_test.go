@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -182,6 +183,246 @@ func TestReleaseNativeArtifactSelection(t *testing.T) {
 				if runErr == nil || !os.IsNotExist(readErr) || !strings.Contains(string(output), "::error::Invalid native messaging-core artifact") || strings.Contains(string(output), "NATIVE_BINARY=") {
 					t.Fatalf("expected selection refusal before verification: err=%v receipt=%q read=%v output=%s", runErr, got, readErr, output)
 				}
+			}
+		})
+	}
+}
+
+func TestNativeSnapshotHarnessGuards(t *testing.T) {
+	data, err := os.ReadFile("scripts/qualify-native-release.sh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	extract := func(name string) string {
+		t.Helper()
+		marker := name + "() {\n"
+		if strings.Count(string(data), marker) != 1 {
+			t.Fatalf("expected one %s function", name)
+		}
+		_, after, _ := strings.Cut(string(data), marker)
+		body, _, ok := strings.Cut(after, "\n}\n")
+		if !ok {
+			t.Fatalf("incomplete %s function", name)
+		}
+		return marker + body + "\n}\n"
+	}
+	bash, err := exec.LookPath("bash")
+	if err != nil {
+		t.Fatal(err)
+	}
+	goBin, err := exec.LookPath("go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, log, rc string
+		pass          bool
+	}{
+		{"exact-native-refusal", "error: invalid syntax\n", "1", true},
+		{"wrong-status", "error: invalid syntax\n", "0", false},
+		{"other-error", "error: permission denied\n", "1", false},
+		{"extra-line", "error: invalid syntax\nNATIVE_BINARY=dist/x\n", "1", false},
+		{"missing-linefeed", "error: invalid syntax", "1", false},
+		{"extra-linefeed", "error: invalid syntax\n\n", "1", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			log := filepath.Join(t.TempDir(), "native.log")
+			if err := os.WriteFile(log, []byte(tc.log), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, bash, "-e", "-o", "pipefail", "-c",
+				extract("native_default_refused")+`native_default_refused "$1" "$2"`, "guard", tc.rc, log)
+			cmd.Env = []string{"PATH=/usr/bin:/bin"}
+			if err := cmd.Run(); (err == nil) != tc.pass {
+				t.Fatalf("unexpected refusal predicate: %v", err)
+			}
+		})
+	}
+	t.Run("foreign-home-refused-before-go", func(t *testing.T) {
+		parent := t.TempDir()
+		scratch := filepath.Join(parent, "owned")
+		foreign := filepath.Join(parent, "foreign")
+		bin := filepath.Join(parent, "bin")
+		if err := os.Mkdir(bin, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(bin, "go"), []byte("#!/bin/sh\nprintf called > \"$0-called\"\nexit 42\n"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bash, "-e", "-o", "pipefail", "-c",
+			extract("configure_owned_telemetry")+`scratch=$1; configure_owned_telemetry`, "telemetry", scratch)
+		cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "HOME=" + foreign, "XDG_CONFIG_HOME=" + filepath.Join(foreign, ".config")}
+		var exit *exec.ExitError
+		if err := cmd.Run(); !errors.As(err, &exit) || exit.ExitCode() != 1 {
+			t.Fatalf("foreign HOME was not refused: %v", err)
+		}
+		if _, err := os.Stat(foreign); !os.IsNotExist(err) {
+			t.Fatalf("foreign HOME changed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(bin, "go-called")); !os.IsNotExist(err) {
+			t.Fatalf("go ran before owned HOME validation: %v", err)
+		}
+	})
+	for _, poison := range []string{"TEST_TELEMETRY_DIR", "GO_TELEMETRY_CHILD", "GO_TELEMETRY_CHILD_UPLOAD", "all"} {
+		t.Run("inherited-telemetry-"+poison, func(t *testing.T) {
+			scratch := t.TempDir()
+			home := filepath.Join(scratch, "home")
+			xdg := filepath.Join(home, ".config")
+			bin := filepath.Join(scratch, "bin")
+			foreign := filepath.Join(scratch, "foreign")
+			calls := filepath.Join(scratch, "calls")
+			if err := os.MkdirAll(xdg, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Mkdir(bin, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(bin, "go"), []byte(`#!/bin/sh
+set -eu
+[ "${TEST_TELEMETRY_DIR+x}${GO_TELEMETRY_CHILD+x}${GO_TELEMETRY_CHILD_UPLOAD+x}" = "" ] || exit 90
+case "$(uname -s)" in
+  Linux) dir="$XDG_CONFIG_HOME/go/telemetry" ;;
+  Darwin) dir="$HOME/Library/Application Support/go/telemetry" ;;
+  *) exit 91 ;;
+esac
+case "$*" in
+  'telemetry off') mkdir -p "$dir"; printf 'off\n' > "$dir/mode"; printf 'off\n' >> "$CALLS" ;;
+  'env GOTELEMETRY GOTELEMETRYDIR GOTOOLCHAIN') printf 'env\n' >> "$CALLS"; printf 'off\n%s\nlocal\n' "$dir" ;;
+  *) exit 92 ;;
+esac
+`), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, bash, "-e", "-o", "pipefail", "-c",
+				extract("configure_owned_telemetry")+`scratch=$1; configure_owned_telemetry`, "guard", scratch)
+			cmd.Env = []string{"PATH=" + bin + ":/usr/bin:/bin", "HOME=" + home, "XDG_CONFIG_HOME=" + xdg, "CALLS=" + calls}
+			for _, pair := range []struct{ key, value string }{
+				{"TEST_TELEMETRY_DIR", foreign}, {"GO_TELEMETRY_CHILD", "1"}, {"GO_TELEMETRY_CHILD_UPLOAD", "1"},
+			} {
+				if poison == "all" || poison == pair.key {
+					cmd.Env = append(cmd.Env, pair.key+"="+pair.value)
+				}
+			}
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("inherited telemetry control reached Go: %v %s", err, output)
+			}
+			if b, err := os.ReadFile(calls); err != nil || string(b) != "off\nenv\n" {
+				t.Fatalf("unexpected Go invocation sequence: %q %v", b, err)
+			}
+			if _, err := os.Stat(foreign); !os.IsNotExist(err) {
+				t.Fatalf("foreign telemetry directory changed: %v", err)
+			}
+		})
+	}
+	t.Run("owned-telemetry-off-no-counter-tree", func(t *testing.T) {
+		scratch := t.TempDir()
+		home := filepath.Join(scratch, "home")
+		xdg := filepath.Join(home, ".config")
+		if err := os.MkdirAll(xdg, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bash, "-e", "-o", "pipefail", "-c",
+			extract("configure_owned_telemetry")+`scratch=$1; configure_owned_telemetry; go clean -modcache; configure_owned_telemetry`, "telemetry", scratch)
+		cmd.Dir = scratch
+		cmd.Env = []string{"PATH=" + filepath.Dir(goBin) + ":/usr/bin:/bin", "HOME=" + home,
+			"XDG_CONFIG_HOME=" + xdg, "GOMODCACHE=" + filepath.Join(scratch, "mod"), "GOCACHE=" + filepath.Join(scratch, "build"),
+			"GOENV=off", "GOTOOLCHAIN=local", "GOPROXY=off", "GOSUMDB=off", "GOWORK=off"}
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("owned telemetry mode/counter preimage refused: %v %s", err, output)
+		}
+	})
+	for _, tc := range []struct {
+		name       string
+		body, want int
+		failClean  bool
+	}{
+		{"clean-success", 0, 0, false},
+		{"clean-preserves-body-failure", 37, 37, false},
+		{"failed-cleanup-fails-success", 0, 1, true},
+		{"failed-cleanup-preserves-body-failure", 37, 37, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parent := t.TempDir()
+			scratch := filepath.Join(parent, "owned")
+			dir := filepath.Join(scratch, "mod", "example.invalid", "mod@v1.0.0")
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(os.MkdirAll(dir, 0o700))
+			must(os.WriteFile(filepath.Join(dir, "file"), []byte("inert"), 0o444))
+			// Real Go clean -modcache must remove its own read-only module
+			// directory; the fake failure uses writable files for test cleanup.
+			if !tc.failClean {
+				must(os.Chmod(dir, 0o555))
+			}
+			neighbor := filepath.Join(parent, "untouched")
+			must(os.WriteFile(neighbor, []byte("sentinel"), 0o600))
+			path := filepath.Dir(goBin) + ":/usr/bin:/bin"
+			if tc.failClean {
+				bin := filepath.Join(parent, "bin")
+				must(os.Mkdir(bin, 0o700))
+				must(os.WriteFile(filepath.Join(bin, "go"), []byte(`#!/bin/sh
+[ "$*" = 'clean -modcache' ] && [ "$GOMODCACHE" = "$EXPECTED_MODCACHE" ] || exit 93
+printf called > "$GOMODCACHE/cleanup-called"
+exit 42
+`), 0o700))
+				path = bin + ":" + path
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			home := filepath.Join(scratch, "home")
+			xdg := filepath.Join(home, ".config")
+			must(os.MkdirAll(xdg, 0o700))
+			run := extract("cleanup") + `scratch=$1; trap cleanup EXIT; exit "$2"`
+			if !tc.failClean {
+				run = extract("cleanup") + extract("configure_owned_telemetry") +
+					`scratch=$1; configure_owned_telemetry; trap cleanup EXIT; exit "$2"`
+			}
+			cmd := exec.CommandContext(ctx, bash, "-e", "-o", "pipefail", "-c", run, "cleanup", scratch, fmt.Sprint(tc.body))
+			cmd.Dir = parent
+			cmd.Env = []string{"PATH=" + path, "HOME=" + home, "XDG_CONFIG_HOME=" + xdg, "GOCACHE=" + filepath.Join(scratch, "build"),
+				"GOMODCACHE=" + filepath.Join(scratch, "mod"), "EXPECTED_MODCACHE=" + filepath.Join(scratch, "mod"),
+				"GOENV=off", "GOTOOLCHAIN=local", "GOPROXY=off", "GOSUMDB=off", "GOWORK=off"}
+			output, runErr := cmd.CombinedOutput()
+			got := 0
+			if runErr != nil {
+				var exit *exec.ExitError
+				if !errors.As(runErr, &exit) {
+					t.Fatalf("cleanup process: %v", runErr)
+				}
+				got = exit.ExitCode()
+			}
+			if got != tc.want {
+				t.Fatalf("cleanup exit %d want %d: %s", got, tc.want, output)
+			}
+			if tc.failClean {
+				marker, err := os.ReadFile(filepath.Join(scratch, "mod", "cleanup-called"))
+				if err != nil || string(marker) != "called" || !strings.Contains(string(output), "Could not clean owned") {
+					t.Fatalf("failed cleanup witness: %q %v %s", marker, err, output)
+				}
+			} else {
+				// The former asynchronous sidecar could recreate the directory
+				// just after successful removal. Check only the exact owned path.
+				for range 5 {
+					if _, err := os.Stat(scratch); !os.IsNotExist(err) {
+						t.Fatalf("owned scratch remains or was recreated: %v", err)
+					}
+					time.Sleep(20 * time.Millisecond)
+				}
+			}
+			if b, err := os.ReadFile(neighbor); err != nil || string(b) != "sentinel" {
+				t.Fatalf("neighbor changed: %q %v", b, err)
 			}
 		})
 	}
