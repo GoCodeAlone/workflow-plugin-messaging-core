@@ -19,21 +19,13 @@ func TestReleaseNativeArtifactSelection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const marker = "      - name: Verify capabilities (runtime truth-check)\n        run: |\n"
-	if strings.Count(string(data), marker) != 1 {
-		t.Fatal("expected one release capability check")
+	const invocation = "      - name: Verify capabilities (runtime truth-check)\n        run: bash scripts/verify-native-release.sh \"${{ runner.temp }}/wfctl-bin/wfctl\"\n"
+	if strings.Count(string(data), invocation) != 1 {
+		t.Fatal("expected one shared release capability check")
 	}
-	_, after, _ := strings.Cut(string(data), marker)
-	var lines []string
-	for _, line := range strings.Split(after, "\n") {
-		if !strings.HasPrefix(line, "          ") {
-			break
-		}
-		lines = append(lines, strings.TrimPrefix(line, "          "))
-	}
-	run := strings.ReplaceAll(strings.Join(lines, "\n"), "${{ runner.temp }}", "$RUNNER_TEMP")
-	if run == "" || strings.Contains(run, "${{") {
-		t.Fatal("empty or unsupported shell block")
+	gate, err := filepath.Abs("scripts/verify-native-release.sh")
+	if err != nil {
+		t.Fatal(err)
 	}
 	find := func(name string) string {
 		t.Helper()
@@ -159,7 +151,7 @@ func TestReleaseNativeArtifactSelection(t *testing.T) {
 
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
-			cmd := exec.CommandContext(ctx, bash, "-e", "-o", "pipefail", "-c", run)
+			cmd := exec.CommandContext(ctx, bash, gate, filepath.Join(work, "wfctl-bin", "wfctl"))
 			cmd.Dir = work
 			cmd.Env = []string{"PATH=" + filepath.Join(work, "bin") + ":" + filepath.Dir(jq) + ":/usr/bin:/bin", "RUNNER_TEMP=" + work}
 			cmd.WaitDelay = time.Second
@@ -179,8 +171,15 @@ func TestReleaseNativeArtifactSelection(t *testing.T) {
 				} else if runErr != nil {
 					t.Fatalf("valid artifact refused: %v output=%s", runErr, output)
 				}
+				if name == "verifier-failure" {
+					if strings.Contains(string(output), "NATIVE_BINARY=") {
+						t.Fatalf("failed verifier produced success receipt: %s", output)
+					}
+				} else if string(output) != "NATIVE_BINARY="+bin+"\n" {
+					t.Fatalf("missing exact verified binary receipt: %s", output)
+				}
 			default:
-				if runErr == nil || !os.IsNotExist(readErr) || !strings.Contains(string(output), "::error::Invalid native messaging-core artifact") {
+				if runErr == nil || !os.IsNotExist(readErr) || !strings.Contains(string(output), "::error::Invalid native messaging-core artifact") || strings.Contains(string(output), "NATIVE_BINARY=") {
 					t.Fatalf("expected selection refusal before verification: err=%v receipt=%q read=%v output=%s", runErr, got, readErr, output)
 				}
 			}

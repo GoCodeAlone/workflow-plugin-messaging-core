@@ -1,0 +1,63 @@
+name: Native release qualification
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/workflows/native-release-qualification.yml'
+      - '.goreleaser.yaml'
+      - 'scripts/verify-native-release.sh'
+      - 'scripts/qualify-native-release.sh'
+      - 'release_native_selection_test.go'
+      - 'plugin.json'
+      - 'plugin.contracts.json'
+      - 'go.mod'
+      - 'go.sum'
+      - 'messaging.go'
+      - 'notification_event.go'
+      - 'LICENSE'
+      - 'cmd/workflow-plugin-messaging-core/**'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/release.yml'
+      - '.github/workflows/native-release-qualification.yml'
+      - '.goreleaser.yaml'
+      - 'scripts/verify-native-release.sh'
+      - 'scripts/qualify-native-release.sh'
+      - 'release_native_selection_test.go'
+      - 'plugin.json'
+      - 'plugin.contracts.json'
+      - 'go.mod'
+      - 'go.sum'
+      - 'messaging.go'
+      - 'notification_event.go'
+      - 'LICENSE'
+      - 'cmd/workflow-plugin-messaging-core/**'
+
+permissions:
+  contents: read
+
+jobs:
+  native-snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: GoCodeAlone/setup-wfctl@2e0915cc52dc050bd004dd2116ee151f5c243de7 # v1.3.0
+        with:
+          version: v0.63.2
+          install-dir: ${{ runner.temp }}/wfctl-bin
+          expected-sha256: 046b445cf14ba53d7b4185b43ebd20528a7c118b33dcb8a7c38cd5094e274fb0 # linux-amd64
+          use-cache: 'false'
+          skip-update: true
+          token: ''
+      - name: Qualify native snapshot (never publish)
+        run: env -i PATH="$PATH" RUNNER_TEMP="$RUNNER_TEMP" GOTOOLCHAIN=local bash scripts/qualify-native-release.sh "${{ runner.temp }}/wfctl-bin/wfctl"
